@@ -562,11 +562,33 @@ td.empty {
   padding: 2rem;
 }
 
+.audit-warning {
+  margin: 0;
+  padding: 0.7rem 1rem;
+  border: 1px solid rgba(245, 196, 81, 0.35);
+  background: rgba(245, 196, 81, 0.08);
+  color: #ffe9b3;
+  border-radius: 10px;
+  font-size: 0.84rem;
+  line-height: 1.5;
+}
+
 .sql-box {
   border: 1px solid var(--border-soft);
   border-radius: 12px;
   background: var(--bg-soft);
   padding: 0.8rem 1rem;
+}
+
+.sql-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 0.55rem;
+}
+
+.sql-actions .ghost-button {
+  padding: 0.32rem 0.7rem;
+  font-size: 0.74rem;
 }
 
 .sql-box summary {

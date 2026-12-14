@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { ChangeEvent, DragEvent } from "react";
 import { diffRowsToCsv, downloadCsv } from "./engine/csv";
 import {
+  MAX_CSV_BYTES,
   errorMessage,
   getEngine,
   type DiffRow,
@@ -13,6 +14,7 @@ import {
   planComparison,
   suggestKeyColumns,
   summarizeRows,
+  type KeyAudit,
   type SchemaPlan,
 } from "./engine/sql";
 import { LEFT_SAMPLE, RIGHT_SAMPLE } from "./samples";
@@ -118,6 +120,8 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState("Load two CSV snapshots, or run the sample diff.");
+  const [audits, setAudits] = useState<{ left: KeyAudit; right: KeyAudit } | null>(null);
+  const [copied, setCopied] = useState(false);
 
   const commonColumns =
     left && right
@@ -125,6 +129,14 @@ function App() {
       : [];
   const bothLoaded = Boolean(left && right);
   const previewPlan = safePreview(left, right, keys);
+  const typeChanges =
+    left && right
+      ? commonColumns.flatMap((column) => {
+          const before = left.info.types[column];
+          const after = right.info.types[column];
+          return before && after && before !== after ? [`${column}: ${before} → ${after}`] : [];
+        })
+      : [];
 
   const loadSide = async (side: Side, filename: string, csv: string) => {
     const info = await engine.loadSnapshot(side, csv);
@@ -135,16 +147,24 @@ function App() {
   };
 
   const onFile = async (side: Side, file: File) => {
+    if (file.size > MAX_CSV_BYTES) {
+      setError(`${file.name} is larger than the ${MAX_CSV_BYTES / (1024 * 1024)} MB limit.`);
+      setStatus("File rejected before reading.");
+      return;
+    }
     setBusy(true);
     setError(null);
     setStatus(`Parsing ${file.name} with DuckDB-WASM…`);
+    const started = performance.now();
     try {
       const csv = await file.text();
       await loadSide(side, file.name, csv);
       setRows(null);
       setPlan(null);
       setSql("");
-      setStatus(`${file.name} parsed. Choose key columns, then run the diff.`);
+      setAudits(null);
+      const elapsed = Math.round(performance.now() - started);
+      setStatus(`${file.name} parsed in ${elapsed} ms. Choose key columns, then run the diff.`);
     } catch (caught) {
       setError(errorMessage(caught));
       setStatus("Parsing failed.");
@@ -169,16 +189,23 @@ function App() {
       keyColumns: nextPlan.keyColumns,
       compareColumns: nextPlan.compareColumns,
     });
-    const result = await engine.diff({
-      leftTable: "left",
-      rightTable: "right",
-      keyColumns: nextPlan.keyColumns,
-      compareColumns: nextPlan.compareColumns,
-    });
+    const started = performance.now();
+    const [result, leftAudit, rightAudit] = await Promise.all([
+      engine.diff({
+        leftTable: "left",
+        rightTable: "right",
+        keyColumns: nextPlan.keyColumns,
+        compareColumns: nextPlan.compareColumns,
+      }),
+      engine.auditKeys("left", nextPlan.keyColumns),
+      engine.auditKeys("right", nextPlan.keyColumns),
+    ]);
     setPlan(nextPlan);
     setSql(nextSql);
     setRows(result);
-    setStatus(`${result.length.toLocaleString()} differing rows found.`);
+    setAudits({ left: leftAudit, right: rightAudit });
+    const elapsed = Math.round(performance.now() - started);
+    setStatus(`${result.length.toLocaleString()} differing rows found in ${elapsed} ms.`);
     return nextPlan;
   };
 
@@ -228,6 +255,7 @@ function App() {
     setPlan(null);
     setRows(null);
     setSql("");
+    setAudits(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [left, right]);
 
@@ -245,6 +273,7 @@ function App() {
     setRows(null);
     setPlan(null);
     setSql("");
+    setAudits(null);
     setStatus("Key selection changed. Run the diff to refresh.");
     setKeys((previous) =>
       previous.includes(column)
@@ -362,10 +391,16 @@ function App() {
                     } with IS DISTINCT FROM.`}
               </p>
               {previewPlan &&
-              (previewPlan.leftOnly.length > 0 || previewPlan.rightOnly.length > 0) ? (
+              (previewPlan.leftOnly.length > 0 ||
+                previewPlan.rightOnly.length > 0 ||
+                typeChanges.length > 0) ? (
                 <p className="schema-warning">
-                  Schema drift: left-only {previewPlan.leftOnly.join(", ") || "none"}; right-only{" "}
-                  {previewPlan.rightOnly.join(", ") || "none"}.
+                  {previewPlan.leftOnly.length > 0 || previewPlan.rightOnly.length > 0
+                    ? `Schema drift: left-only ${previewPlan.leftOnly.join(", ") || "none"}; right-only ${
+                        previewPlan.rightOnly.join(", ") || "none"
+                      }. `
+                    : ""}
+                  {typeChanges.length > 0 ? `Type drift: ${typeChanges.join("; ")}.` : ""}
                 </p>
               ) : null}
             </>
@@ -402,6 +437,22 @@ function App() {
                 Export diff CSV
               </button>
             </div>
+
+            {audits &&
+            (audits.left.duplicates > 0 ||
+              audits.right.duplicates > 0 ||
+              audits.left.nullKeys > 0 ||
+              audits.right.nullKeys > 0) ? (
+              <p className="audit-warning" role="status">
+                Key audit: left has {audits.left.duplicates.toLocaleString()} duplicate key{" "}
+                {audits.left.duplicates === 1 ? "row" : "rows"} and{" "}
+                {audits.left.nullKeys.toLocaleString()} null key rows; right has{" "}
+                {audits.right.duplicates.toLocaleString()} duplicate key{" "}
+                {audits.right.duplicates === 1 ? "row" : "rows"} and{" "}
+                {audits.right.nullKeys.toLocaleString()} null key rows. Duplicate keys multiply
+                join matches.
+              </p>
+            ) : null}
 
             <div className="table-wrap">
               <table>
@@ -450,8 +501,15 @@ function App() {
                             if (kind === "added") return <td key={column}>{formatCell(after)}</td>;
                             if (kind === "removed") return <td key={column}>{formatCell(before)}</td>;
                             const different = formatCell(before) !== formatCell(after);
+                            if (!different) {
+                              return (
+                                <td key={column} className="cell-same">
+                                  {formatCell(before)}
+                                </td>
+                              );
+                            }
                             return (
-                              <td key={column} className={different ? "cell-changed" : "cell-same"}>
+                              <td key={column} className="cell-changed">
                                 {formatCell(before)}
                                 <span className="arrow" aria-label="changed to">
                                   {" "}
@@ -471,6 +529,23 @@ function App() {
 
             <details className="sql-box">
               <summary>Show the generated SQL</summary>
+              <div className="sql-actions">
+                <button
+                  className="ghost-button"
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard
+                      .writeText(sql)
+                      .then(() => {
+                        setCopied(true);
+                        window.setTimeout(() => setCopied(false), 1600);
+                      })
+                      .catch(() => setStatus("Clipboard permission denied; select the SQL manually."));
+                  }}
+                >
+                  {copied ? "Copied" : "Copy SQL"}
+                </button>
+              </div>
               <pre>{sql}</pre>
             </details>
           </section>

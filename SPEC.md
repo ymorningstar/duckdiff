@@ -29,9 +29,16 @@ duckdiff runs a real analytical database in a Web Worker, in the tab:
   SQL never concatenates unquoted user input.
 - Result rows carry `__status` (`added`, `removed`, `changed`), coalesced key values, and
   `<column>__left` / `<column>__right` values.
+- Before showing results the engine audits both sides: duplicate key groups (copies > 1)
+  and rows where any key part is NULL. These counts are surfaced in the UI because they
+  change how the join should be read.
 
 Duplicate keys are not deduplicated: a key appearing twice on one side produces a join
 multiplicity. This is documented as a limitation rather than hidden.
+
+CSV input is capped at 64 MB per file; larger files are rejected before DuckDB reads
+them. When a snapshot is replaced, its previous virtual file is dropped after the new
+view succeeds so repeated uploads do not accumulate WASM filesystem buffers.
 
 ## Engine
 
@@ -46,7 +53,9 @@ converted to plain rows; BigInt values outside the safe integer range become str
 - Shared-column chips select the key; a suggestion prefers `sku`, `id`, `key`, `code`, `email`,
   then the first shared column.
 - Summary counts for added/removed/changed, a scrollable table with status pills, changed-cell
-  highlighting, the generated SQL in a disclosure, and CSV export.
+  highlighting, the generated SQL in a disclosure with a copy button, and CSV export.
+- Type-drift warnings compare DuckDB's inferred types for shared columns.
+- Timing lines report how long a snapshot parse and a diff (including audits) took.
 - A built-in two-week supplier catalog sample exercises the whole path; `?demo=1` loads it.
 
 ## Non-goals

@@ -25,15 +25,16 @@ engine, which is why it dominates the download.
 | Asset | Raw | gzip |
 | --- | ---: | ---: |
 | `index.html` | 0.56 kB | 0.35 kB |
-| CSS | 8.46 kB | 2.66 kB |
-| App JS | 430.09 kB | 119.11 kB |
+| CSS | 9.43 kB | 2.83 kB |
+| App JS | 439.59 kB | 122.21 kB |
 | DuckDB worker JS | 844.64 kB | (served as-is) |
 | **DuckDB WASM** | **39,362.65 kB** | **8,863.96 kB** |
 
-Build time in this run: **1.78 s** (`tsc -b && vite build`), after dependencies were
+Build time in this run: **2.69 s** (`tsc -b && vite build`), after dependencies were
 installed. The WASM binary is bundled locally (not fetched from a CDN), so a deployment
 ships ~40 MB of static assets. That is the honest cost of running a real database
-engine in the tab; the README calls it out instead of hiding it.
+engine in the tab; the README calls it out instead of hiding it. The Parquet sample
+fixtures (`public/samples/*.parquet`, 1,162 and 1,161 bytes) are copied as static assets.
 
 ## In-browser demo
 
@@ -42,31 +43,34 @@ SKUs, two removed SKUs, and three changed rows.
 
 | Measurement | Result |
 | --- | ---: |
-| Cold start: click sample → results rendered (includes WASM instantiation, two CSV parses, diff, key audits) | **2,059 ms** |
-| Diff + two key audits on already-loaded data (engine-reported) | **237 ms** |
+| Diff + key audits + drift, CSV sample (engine-reported) | **989 ms** |
+| Diff + key audits + drift, Parquet sample (engine-reported) | **325 ms** |
 | Differing rows found | 7 (2 added, 2 removed, 3 changed) |
+| Drift columns evaluated | 5 (3 numeric, 2 categorical) |
 
 Notes:
 
-- Cold start was measured on the Vite **dev** server in the browser preview pane; a
-  production build usually instantiates faster because the WASM is served from a static
-  file with cache headers. No production cold-start number is claimed.
-- The 237 ms includes the generated diff query plus two audit queries (duplicate keys
-  and NULL keys for both sides), each in a fresh Web Worker connection.
+- Both timings were taken on the Vite **dev** server in the browser preview pane after
+  WASM instantiation, so they measure the query path, not cold start. The earlier build's
+  cold-start number (2,059 ms) is not comparable because drift was not part of it.
+- The engine-reported time includes the generated diff query, two duplicate-key audits,
+  two NULL-key audits, five null-count scans, and ten reservoir samples (two per compared
+  column) — each in a fresh Web Worker connection.
 - The sample is tiny. Query time is dominated by DuckDB query compilation and Arrow
   bridging, not by row scanning; a 100,000-row file will be slower, but no large-file
-  benchmark was run in this environment.
+  benchmark was run in this environment. On five rows, PSI with ten bins is extreme by
+  construction; the drift thresholds assume a population.
 
 ## Tests
 
 | Suite | Result |
 | --- | ---: |
-| `vitest run` | 29 tests, 3 files, ~0.45 s |
+| `vitest run` | 56 tests, 4 files, ~1.4 s |
 | `npm run typecheck` | clean (strict, no unused locals, bundler resolution) |
 | `npm run build` | clean |
 
-The unit suite covers pure SQL/CSV code. The DuckDB path itself is verified in the
-browser (2,059 ms run above), not mocked in Node.
+The unit suite covers pure SQL, drift, repair, and CSV code. The DuckDB path itself is
+verified in the browser (CSV and Parquet runs above), not mocked in Node.
 
 ## A regression worth recording
 

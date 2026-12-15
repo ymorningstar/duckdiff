@@ -606,6 +606,89 @@ td.empty {
   color: #c7d3ee;
 }
 
+.sample-parquet {
+  padding: 0.5rem 0.8rem;
+  font-size: 0.85rem;
+}
+
+.drift {
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+}
+
+.drift-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+
+.drift-head h2 {
+  margin: 0.15rem 0 0;
+  font-size: 1.05rem;
+}
+
+.drift-note {
+  margin: 0;
+  max-width: 46ch;
+  color: var(--muted);
+  font-size: 0.78rem;
+  line-height: 1.5;
+}
+
+.drift-column {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  font-weight: 600;
+}
+
+.drift-kind {
+  color: var(--muted);
+  font-size: 0.68rem;
+  font-weight: 400;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.drift-chip {
+  display: inline-block;
+  border-radius: 999px;
+  padding: 0.12rem 0.55rem;
+  font-size: 0.72rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  border: 1px solid currentColor;
+}
+
+.drift-stable {
+  color: var(--added);
+  background: rgba(70, 217, 138, 0.08);
+}
+
+.drift-watch {
+  color: var(--changed);
+  background: rgba(245, 196, 81, 0.08);
+}
+
+.drift-shift {
+  color: var(--removed);
+  background: rgba(255, 123, 138, 0.08);
+}
+
+.drift-footnote {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.76rem;
+}
+
+.drift-footnote code {
+  font-family: var(--mono);
+  color: #c7d3ee;
+}
+
 footer {
   border-top: 1px solid var(--border-soft);
   padding: 1.1rem clamp(1rem, 4vw, 3rem);

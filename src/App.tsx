@@ -1,15 +1,18 @@
 import { useEffect, useRef, useState } from "react";
 import type { ChangeEvent, DragEvent } from "react";
-import { diffRowsToCsv, downloadCsv } from "./engine/csv";
+import { diffRowsToCsv, downloadCsv, downloadText } from "./engine/csv";
 import {
-  MAX_CSV_BYTES,
+  MAX_FILE_BYTES,
   errorMessage,
   getEngine,
   type DiffRow,
+  type SnapshotFormat,
   type SnapshotInfo,
 } from "./engine/browser";
+import type { DriftRow } from "./engine/drift";
 import {
   buildDiffSql,
+  buildRepairSql,
   formatCell,
   planComparison,
   suggestKeyColumns,
@@ -70,24 +73,27 @@ function SnapshotCard({ side, eyebrow, hint, snapshot, busy, onFile }: SnapshotC
         <>
           <h2 title={snapshot.filename}>{snapshot.filename}</h2>
           <p className="snapshot-meta">
-            {snapshot.info.rowCount.toLocaleString()} rows · {snapshot.info.columns.length} columns
+            {snapshot.info.rowCount.toLocaleString()} rows · {snapshot.info.columns.length} columns ·{" "}
+            {snapshot.info.format.toUpperCase()}
           </p>
           <p className="snapshot-columns">{snapshot.info.columns.join(" · ")}</p>
         </>
       ) : (
         <>
           <h2>{hint}</h2>
-          <p className="snapshot-meta">CSV with a header row. Parsed by DuckDB, not by regex.</p>
+          <p className="snapshot-meta">
+            CSV or Parquet. Parsed by DuckDB-WASM, not by regex.
+          </p>
         </>
       )}
       <label className={`file-button ${busy ? "is-disabled" : ""}`} htmlFor={inputId}>
-        {snapshot ? "Replace CSV" : "Choose CSV"}
+        {snapshot ? "Replace file" : "Choose file"}
       </label>
       <input
         id={inputId}
         className="visually-hidden"
         type="file"
-        accept=".csv,text/csv"
+        accept=".csv,.parquet,text/csv,application/vnd.apache.parquet"
         onChange={handleChange}
         disabled={busy}
       />
@@ -121,6 +127,8 @@ function App() {
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState("Load two CSV snapshots, or run the sample diff.");
   const [audits, setAudits] = useState<{ left: KeyAudit; right: KeyAudit } | null>(null);
+  const [drift, setDrift] = useState<DriftRow[] | null>(null);
+  const [repairSql, setRepairSql] = useState("");
   const [copied, setCopied] = useState(false);
 
   const commonColumns =
@@ -138,8 +146,13 @@ function App() {
         })
       : [];
 
-  const loadSide = async (side: Side, filename: string, csv: string) => {
-    const info = await engine.loadSnapshot(side, csv);
+  const loadSide = async (
+    side: Side,
+    filename: string,
+    payload: string | Uint8Array,
+    format: SnapshotFormat,
+  ) => {
+    const info = await engine.loadSnapshot(side, payload, format);
     const loaded: LoadedSnapshot = { filename, info };
     if (side === "left") setLeft(loaded);
     else setRight(loaded);
@@ -147,22 +160,36 @@ function App() {
   };
 
   const onFile = async (side: Side, file: File) => {
-    if (file.size > MAX_CSV_BYTES) {
-      setError(`${file.name} is larger than the ${MAX_CSV_BYTES / (1024 * 1024)} MB limit.`);
+    const lower = file.name.toLowerCase();
+    const format: SnapshotFormat | null = lower.endsWith(".parquet")
+      ? "parquet"
+      : lower.endsWith(".csv")
+        ? "csv"
+        : null;
+    if (format === null) {
+      setError("duckdiff reads CSV and Parquet snapshots only.");
+      setStatus("File rejected by extension.");
+      return;
+    }
+    if (file.size > MAX_FILE_BYTES) {
+      setError(`${file.name} is larger than the ${MAX_FILE_BYTES / (1024 * 1024)} MB limit.`);
       setStatus("File rejected before reading.");
       return;
     }
     setBusy(true);
     setError(null);
-    setStatus(`Parsing ${file.name} with DuckDB-WASM…`);
+    setStatus(`Parsing ${file.name} as ${format.toUpperCase()} with DuckDB-WASM…`);
     const started = performance.now();
     try {
-      const csv = await file.text();
-      await loadSide(side, file.name, csv);
+      const payload: string | Uint8Array =
+        format === "csv" ? await file.text() : new Uint8Array(await file.arrayBuffer());
+      await loadSide(side, file.name, payload, format);
       setRows(null);
       setPlan(null);
       setSql("");
       setAudits(null);
+      setDrift(null);
+      setRepairSql("");
       const elapsed = Math.round(performance.now() - started);
       setStatus(`${file.name} parsed in ${elapsed} ms. Choose key columns, then run the diff.`);
     } catch (caught) {
@@ -189,8 +216,12 @@ function App() {
       keyColumns: nextPlan.keyColumns,
       compareColumns: nextPlan.compareColumns,
     });
+    const driftColumns = nextPlan.compareColumns.map((column) => ({
+      column,
+      type: rightSnapshot.info.types[column] ?? leftSnapshot.info.types[column] ?? "",
+    }));
     const started = performance.now();
-    const [result, leftAudit, rightAudit] = await Promise.all([
+    const [result, leftAudit, rightAudit, driftRows] = await Promise.all([
       engine.diff({
         leftTable: "left",
         rightTable: "right",
@@ -199,13 +230,28 @@ function App() {
       }),
       engine.auditKeys("left", nextPlan.keyColumns),
       engine.auditKeys("right", nextPlan.keyColumns),
+      engine.drift(driftColumns),
     ]);
+    const summary = summarizeRows(result);
     setPlan(nextPlan);
     setSql(nextSql);
     setRows(result);
     setAudits({ left: leftAudit, right: rightAudit });
+    setDrift(driftRows);
+    setRepairSql(
+      buildRepairSql(nextPlan.keyColumns, nextPlan.compareColumns, {
+        added: summary.added,
+        removed: summary.removed,
+        changed: summary.changed,
+      }),
+    );
     const elapsed = Math.round(performance.now() - started);
-    setStatus(`${result.length.toLocaleString()} differing rows found in ${elapsed} ms.`);
+    setStatus(
+      `${result.length.toLocaleString()} differing rows found in ${elapsed} ms. ` +
+        `Distribution drift checked on ${driftRows.length} compared ${
+          driftRows.length === 1 ? "column" : "columns"
+        }.`,
+    );
     return nextPlan;
   };
 
@@ -224,13 +270,45 @@ function App() {
     }
   };
 
-  const loadSample = async () => {
+  const loadSampleSet = async (format: SnapshotFormat) => {
     setBusy(true);
     setError(null);
-    setStatus("Loading the two-week supplier catalog sample…");
+    setStatus(
+      format === "csv"
+        ? "Loading the two-week supplier catalog sample…"
+        : "Loading the local Parquet copies of the sample…",
+    );
     try {
-      const leftSnapshot = await loadSide("left", LEFT_SAMPLE.filename, LEFT_SAMPLE.csv);
-      const rightSnapshot = await loadSide("right", RIGHT_SAMPLE.filename, RIGHT_SAMPLE.csv);
+      let leftSnapshot: LoadedSnapshot;
+      let rightSnapshot: LoadedSnapshot;
+      if (format === "csv") {
+        leftSnapshot = await loadSide("left", LEFT_SAMPLE.filename, LEFT_SAMPLE.csv, "csv");
+        rightSnapshot = await loadSide("right", RIGHT_SAMPLE.filename, RIGHT_SAMPLE.csv, "csv");
+      } else {
+        const [leftResponse, rightResponse] = await Promise.all([
+          fetch("samples/supplier-week-41.parquet"),
+          fetch("samples/supplier-week-42.parquet"),
+        ]);
+        if (!leftResponse.ok || !rightResponse.ok) {
+          throw new Error("The Parquet sample files are missing from this build.");
+        }
+        const [leftBuffer, rightBuffer] = await Promise.all([
+          leftResponse.arrayBuffer(),
+          rightResponse.arrayBuffer(),
+        ]);
+        leftSnapshot = await loadSide(
+          "left",
+          "supplier-week-41.parquet",
+          new Uint8Array(leftBuffer),
+          "parquet",
+        );
+        rightSnapshot = await loadSide(
+          "right",
+          "supplier-week-42.parquet",
+          new Uint8Array(rightBuffer),
+          "parquet",
+        );
+      }
       const common = leftSnapshot.info.columns.filter((column) =>
         rightSnapshot.info.columns.includes(column),
       );
@@ -256,6 +334,8 @@ function App() {
     setRows(null);
     setSql("");
     setAudits(null);
+    setDrift(null);
+    setRepairSql("");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [left, right]);
 
@@ -264,7 +344,7 @@ function App() {
     const wantsDemo = new URLSearchParams(window.location.search).get("demo") === "1";
     if (wantsDemo) {
       demoStarted.current = true;
-      void loadSample();
+      void loadSampleSet("csv");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -274,6 +354,8 @@ function App() {
     setPlan(null);
     setSql("");
     setAudits(null);
+    setDrift(null);
+    setRepairSql("");
     setStatus("Key selection changed. Run the diff to refresh.");
     setKeys((previous) =>
       previous.includes(column)
@@ -302,25 +384,38 @@ function App() {
       <main>
         <section className="hero">
           <div className="hero-copy">
-            <p className="eyebrow">Supplier catalog reconciliation</p>
+            <p className="eyebrow">Supplier catalog reconciliation · CSV + Parquet</p>
             <h1>
               See exactly what changed
-              <span className="accent"> between two CSV snapshots.</span>
+              <span className="accent"> between two snapshots.</span>
             </h1>
             <p className="hero-lede">
-              Drop last week&apos;s price list and this week&apos;s. DuckDB-WASM parses both
-              files in your tab, joins them on the keys you choose, and shows added,
-              removed, and changed rows — with the generated SQL and a CSV export.
+              Drop last week&apos;s price list and this week&apos;s. DuckDB-WASM parses CSV
+              or Parquet in your tab, joins them on the keys you choose, and shows added,
+              removed, and changed rows — with distribution drift, the generated SQL, a
+              repair script, and a CSV export.
             </p>
           </div>
           <aside className="hero-panel">
             <p className="panel-title">Start with real data</p>
             <p className="panel-copy">
               A two-week supplier catalog: 5 rows before, 5 after, prices and lead times
-              moved, two SKUs retired, two introduced.
+              moved, two SKUs retired, two introduced. The Parquet copies are the same
+              rows, stored as ZSTD-compressed Parquet.
             </p>
-            <button className="primary-button" onClick={() => void loadSample()} disabled={busy}>
-              {busy ? "Working…" : "Run the sample diff"}
+            <button
+              className="primary-button"
+              onClick={() => void loadSampleSet("csv")}
+              disabled={busy}
+            >
+              {busy ? "Working…" : "Run the CSV sample"}
+            </button>
+            <button
+              className="ghost-button sample-parquet"
+              onClick={() => void loadSampleSet("parquet")}
+              disabled={busy}
+            >
+              Run the Parquet sample
             </button>
             <p className="panel-footnote">No account, no server, no file picker tricks.</p>
           </aside>
@@ -436,6 +531,13 @@ function App() {
               >
                 Export diff CSV
               </button>
+              <button
+                className="ghost-button"
+                onClick={() => downloadText("repair.sql", repairSql, "text/plain;charset=utf-8")}
+                disabled={summary.total === 0}
+              >
+                Download repair.sql
+              </button>
             </div>
 
             {audits &&
@@ -452,6 +554,61 @@ function App() {
                 {audits.right.nullKeys.toLocaleString()} null key rows. Duplicate keys multiply
                 join matches.
               </p>
+            ) : null}
+
+            {drift && drift.length > 0 ? (
+              <div className="drift">
+                <div className="drift-head">
+                  <div>
+                    <p className="eyebrow">Distribution drift</p>
+                    <h2>Did the shape change, not just the rows?</h2>
+                  </div>
+                  <p className="drift-note">
+                    PSI and KS use reservoir samples of up to 20,000 non-null values per side;
+                    null rates use the full table. Watch at PSI 0.10 / KS 0.20 / null shift 5
+                    points, shift at 0.25 / 0.50 / 15.
+                  </p>
+                </div>
+                <div className="table-wrap">
+                  <table className="drift-table">
+                    <caption className="visually-hidden">
+                      Distribution drift between the two snapshots
+                    </caption>
+                    <thead>
+                      <tr>
+                        <th scope="col">Column</th>
+                        <th scope="col">PSI</th>
+                        <th scope="col">KS</th>
+                        <th scope="col">Nulls before → after</th>
+                        <th scope="col">Verdict</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {drift.map((row) => (
+                        <tr key={row.column}>
+                          <td className="drift-column">
+                            {row.column}
+                            <span className="drift-kind">{row.kind}</span>
+                          </td>
+                          <td>{row.psi.toFixed(3)}</td>
+                          <td>{row.ks === null ? "—" : row.ks.toFixed(3)}</td>
+                          <td>
+                            {(row.leftNullRate * 100).toFixed(1)}% →{" "}
+                            {(row.rightNullRate * 100).toFixed(1)}%
+                          </td>
+                          <td>
+                            <span className={`drift-chip drift-${row.verdict}`}>{row.verdict}</span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <p className="drift-footnote">
+                  repair.sql targets tables named <code>left_snapshot</code> and{" "}
+                  <code>right_snapshot</code>; rename them to your real tables before running.
+                </p>
+              </div>
             ) : null}
 
             <div className="table-wrap">
@@ -554,8 +711,8 @@ function App() {
 
       <footer>
         <p>
-          Local-first: the CSV bytes stay in this tab and are parsed by DuckDB-WASM.
-          MIT licensed.
+          Local-first: the CSV and Parquet bytes stay in this tab and are parsed by
+          DuckDB-WASM. MIT licensed.
         </p>
       </footer>
     </div>

@@ -3,6 +3,9 @@ import {
   PRESENCE_COLUMN,
   STATUS_COLUMN,
   buildDiffSql,
+  buildNullStatsSql,
+  buildRepairSql,
+  buildSampleSql,
   formatCell,
   planComparison,
   quoteIdentifier,
@@ -176,5 +179,78 @@ describe("formatCell", () => {
     expect(formatCell(new Date("2026-01-02T03:04:05Z"))).toBe("2026-01-02T03:04:05.000Z");
     expect(formatCell("SKU-1")).toBe("SKU-1");
     expect(formatCell(4.5)).toBe("4.5");
+  });
+});
+
+describe("buildNullStatsSql", () => {
+  it("counts NULLs per column in a single scan", () => {
+    const sql = buildNullStatsSql("left", ["unit_cost", "lead time"]);
+    expect(sql).toContain("COUNT(*) AS total");
+    expect(sql).toContain('COUNT(*) FILTER (WHERE "unit_cost" IS NULL) AS "null_0"');
+    expect(sql).toContain('COUNT(*) FILTER (WHERE "lead time" IS NULL) AS "null_1"');
+    expect(sql).toContain('FROM "left"');
+  });
+
+  it("requires at least one column", () => {
+    expect(() => buildNullStatsSql("left", [])).toThrow(/at least one/);
+  });
+});
+
+describe("buildSampleSql", () => {
+  it("takes a deterministic reservoir sample of non-null values", () => {
+    const sql = buildSampleSql("right", "unit_cost", 500, 42);
+    expect(sql).toContain('SELECT "unit_cost" AS value');
+    expect(sql).toContain('WHERE "unit_cost" IS NOT NULL');
+    expect(sql).toContain("USING SAMPLE 500 ROWS (reservoir, 42)");
+  });
+
+  it("clamps sample sizes to at least one row", () => {
+    expect(buildSampleSql("left", "price", 0)).toContain("USING SAMPLE 1 ROWS");
+  });
+});
+
+describe("buildRepairSql", () => {
+  const keys = ["sku", "region"];
+  const compares = ["unit_cost", "lead_time_days"];
+
+  it("emits update, insert, and delete sections with key joins", () => {
+    const sql = buildRepairSql(keys, compares, { added: 2, removed: 3, changed: 4 });
+    expect(sql.startsWith("-- duckdiff repair script")).toBe(true);
+    expect(sql).toContain("BEGIN TRANSACTION;");
+    expect(sql).toContain("COMMIT;");
+    expect(sql).toContain("-- 4 changed row(s)");
+    expect(sql).toContain('SET "unit_cost" = l."unit_cost"');
+    expect(sql).toContain('l."sku" IS NOT DISTINCT FROM r."sku"');
+    expect(sql).toContain('l."region" IS NOT DISTINCT FROM r."region"');
+    expect(sql).toContain("-- 3 row(s) exist only on the left");
+    expect(sql).toContain("INSERT INTO right_snapshot");
+    expect(sql).toContain("-- 2 row(s) exist only on the right");
+    expect(sql).toContain("DELETE FROM right_snapshot AS r");
+  });
+
+  it("omits sections that would change nothing", () => {
+    const sql = buildRepairSql(keys, compares, { added: 0, removed: 0, changed: 0 });
+    expect(sql).not.toContain("UPDATE ");
+    expect(sql).not.toContain("INSERT INTO");
+    expect(sql).not.toContain("DELETE FROM");
+    expect(sql).toContain("BEGIN TRANSACTION;");
+  });
+
+  it("skips the update when no columns are compared", () => {
+    const sql = buildRepairSql(["sku"], [], { added: 0, removed: 1, changed: 5 });
+    expect(sql).not.toContain("SET ");
+    expect(sql).toContain("INSERT INTO right_snapshot");
+  });
+
+  it("rejects invalid counts and key/compare overlap", () => {
+    expect(() =>
+      buildRepairSql(keys, compares, { added: -1, removed: 0, changed: 0 }),
+    ).toThrow(/non-negative/);
+    expect(() =>
+      buildRepairSql(keys, compares, { added: 0.5, removed: 0, changed: 0 }),
+    ).toThrow(/integer/);
+    expect(() =>
+      buildRepairSql(keys, ["sku"], { added: 0, removed: 0, changed: 0 }),
+    ).toThrow(/both a key/);
   });
 });

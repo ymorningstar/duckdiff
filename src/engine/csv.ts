@@ -34,8 +34,8 @@ export function diffRowsToCsv(
   return serializeCsv(header, projected);
 }
 
-export function downloadCsv(filename: string, contents: string): void {
-  const blob = new Blob([contents], { type: "text/csv;charset=utf-8" });
+export function downloadText(filename: string, contents: string, mime: string): void {
+  const blob = new Blob([contents], { type: mime });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.href = url;
@@ -47,4 +47,8 @@ export function downloadCsv(filename: string, contents: string): void {
   // Firefox and Safari may not have started reading the blob yet when click()
   // returns, so keep the object URL alive briefly instead of revoking inline.
   window.setTimeout(() => URL.revokeObjectURL(url), 2_000);
+}
+
+export function downloadCsv(filename: string, contents: string): void {
+  downloadText(filename, contents, "text/csv;charset=utf-8");
 }

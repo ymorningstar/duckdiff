@@ -183,6 +183,116 @@ export function buildNullKeySql(table: string, keyColumns: readonly string[]): s
   return `SELECT COUNT(*) AS null_keys FROM ${quoteIdentifier(table)} WHERE ${nullTest}`;
 }
 
+export function buildNullStatsSql(table: string, columns: readonly string[]): string {
+  requireUniqueNonEmpty(columns, "Columns");
+  const selects = columns.map(
+    (column, index) =>
+      `COUNT(*) FILTER (WHERE ${quoteIdentifier(column)} IS NULL) AS ${quoteIdentifier(`null_${index}`)}`,
+  );
+  return `SELECT COUNT(*) AS total, ${selects.join(", ")} FROM ${quoteIdentifier(table)}`;
+}
+
+export function buildSampleSql(
+  table: string,
+  column: string,
+  size = 20_000,
+  seed = 7,
+): string {
+  const name = quoteIdentifier(column);
+  const rows = Math.max(1, Math.floor(size));
+  return [
+    `SELECT ${name} AS value FROM (`,
+    `  SELECT ${name} FROM ${quoteIdentifier(table)} WHERE ${name} IS NOT NULL`,
+    `) USING SAMPLE ${rows} ROWS (reservoir, ${Math.floor(seed)})`,
+  ].join("\n");
+}
+
+export interface RepairCounts {
+  added: number;
+  removed: number;
+  changed: number;
+}
+
+/**
+ * Repair script that makes `right_snapshot` agree with `left_snapshot` on the chosen
+ * keys. Values are never inlined; every change is expressed as a key join, so the file
+ * stays small, reviewable, and independent of the data values.
+ */
+export function buildRepairSql(
+  keyColumns: readonly string[],
+  compareColumns: readonly string[],
+  counts: RepairCounts,
+): string {
+  requireUniqueNonEmpty(keyColumns, "Key columns");
+  requireUniqueNonEmpty(compareColumns, "Compare columns", true);
+  const keySet = new Set(keyColumns);
+  for (const column of compareColumns) {
+    if (keySet.has(column)) {
+      throw new Error(`"${column}" cannot be both a key and a compared column.`);
+    }
+  }
+  for (const [label, value] of Object.entries(counts)) {
+    if (!Number.isInteger(value) || value < 0) {
+      throw new Error(`Repair count "${label}" must be a non-negative integer.`);
+    }
+  }
+  const keys = keyColumns.map(quoteIdentifier);
+  const keyMatch = (leftAlias: string, rightAlias: string): string =>
+    keys.map((key) => `${leftAlias}.${key} IS NOT DISTINCT FROM ${rightAlias}.${key}`).join("\n      AND ");
+  const lines: string[] = [
+    "-- duckdiff repair script",
+    "-- Target tables are named left_snapshot and right_snapshot; rename them to your",
+    "-- real tables before running. Every statement joins on the selected keys, so no",
+    "-- data values are inlined and NULL keys compare as equal.",
+    `-- Expected effect: ${counts.changed} changed rows updated, ${counts.removed} rows inserted, ${counts.added} rows deleted.`,
+    "",
+    "BEGIN TRANSACTION;",
+  ];
+  if (counts.changed > 0 && compareColumns.length > 0) {
+    const assignments = compareColumns
+      .map((column) => `${quoteIdentifier(column)} = l.${quoteIdentifier(column)}`)
+      .join(",\n    ");
+    const changedCondition = compareColumns
+      .map((column) => `l.${quoteIdentifier(column)} IS DISTINCT FROM r.${quoteIdentifier(column)}`)
+      .join("\n    OR ");
+    lines.push(
+      "",
+      `-- ${counts.changed} changed row(s): copy every compared column from the left side.`,
+      "UPDATE right_snapshot AS r",
+      `SET ${assignments}`,
+      "FROM left_snapshot AS l",
+      `WHERE ${keyMatch("l", "r")}`,
+      `  AND (${changedCondition});`,
+    );
+  }
+  if (counts.removed > 0) {
+    lines.push(
+      "",
+      `-- ${counts.removed} row(s) exist only on the left: insert them into the right side.`,
+      "-- The column order must match; adapt the SELECT list if the schemas drifted.",
+      "INSERT INTO right_snapshot",
+      "SELECT l.* FROM left_snapshot AS l",
+      "WHERE NOT EXISTS (",
+      "  SELECT 1 FROM right_snapshot AS r",
+      `  WHERE ${keyMatch("l", "r")}`,
+      ");",
+    );
+  }
+  if (counts.added > 0) {
+    lines.push(
+      "",
+      `-- ${counts.added} row(s) exist only on the right: delete them to match the left.`,
+      "DELETE FROM right_snapshot AS r",
+      "WHERE NOT EXISTS (",
+      "  SELECT 1 FROM left_snapshot AS l",
+      `  WHERE ${keyMatch("l", "r")}`,
+      ");",
+    );
+  }
+  lines.push("", "COMMIT;", "");
+  return lines.join("\n");
+}
+
 export interface KeyAudit {
   duplicates: number;
   nullKeys: number;

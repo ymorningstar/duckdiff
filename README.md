@@ -9,6 +9,10 @@
 ![DuckDB-WASM 1.32](https://img.shields.io/badge/DuckDB--WASM-1.32-success.svg)
 ![Local-first](https://img.shields.io/badge/Local--first-no%20upload-success.svg)
 
+![Live Demo](docs/demo.gif)
+
+*Recorded from the running app: CSV sample diff → distribution drift verdicts → generated SQL → the same flow through Parquet.*
+
 Drop last week's supplier price list and this week's. duckdiff parses both files —
 CSV or Parquet — with **DuckDB-WASM**, joins them on the key columns you choose with
 null-safe SQL, and shows added, removed, and changed rows. It also measures whether the

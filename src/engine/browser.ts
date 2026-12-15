@@ -5,18 +5,39 @@ import {
   buildDiffSql,
   buildDuplicateKeySql,
   buildNullKeySql,
+  buildNullStatsSql,
+  buildSampleSql,
+  formatCell,
   quoteIdentifier,
   type DiffRequest,
   type KeyAudit,
   type RowStatus,
 } from "./sql";
+import {
+  categoricalPsi,
+  driftVerdict,
+  isNumericType,
+  ksStatistic,
+  nullRates,
+  psi,
+  type DriftRow,
+} from "./drift";
 
-export const MAX_CSV_BYTES = 64 * 1024 * 1024;
+export const MAX_FILE_BYTES = 64 * 1024 * 1024;
+export const MAX_CSV_BYTES = MAX_FILE_BYTES;
+
+export type SnapshotFormat = "csv" | "parquet";
 
 export interface SnapshotInfo {
   columns: string[];
   types: Record<string, string>;
   rowCount: number;
+  format: SnapshotFormat;
+}
+
+export interface DriftColumn {
+  column: string;
+  type: string;
 }
 
 export type DiffRow = Record<string, unknown> & { __status?: RowStatus };
@@ -105,21 +126,43 @@ export class DuckDiffEngine {
     return database;
   }
 
-  async loadSnapshot(alias: "left" | "right", csv: string): Promise<SnapshotInfo> {
-    if (csv.length > MAX_CSV_BYTES) {
-      throw new Error(`CSV exceeds the ${MAX_CSV_BYTES / (1024 * 1024)} MB limit.`);
+  async loadSnapshot(
+    alias: "left" | "right",
+    payload: string | Uint8Array,
+    format: SnapshotFormat = "csv",
+  ): Promise<SnapshotInfo> {
+    const size =
+      typeof payload === "string" ? new TextEncoder().encode(payload).byteLength : payload.byteLength;
+    if (size > MAX_FILE_BYTES) {
+      throw new Error(`Snapshot exceeds the ${MAX_FILE_BYTES / (1024 * 1024)} MB limit.`);
+    }
+    if (format !== "csv" && format !== "parquet") {
+      throw new Error(`Unsupported snapshot format: ${String(format)}.`);
     }
     const database = await this.getDatabase();
     const safeAlias = alias === "left" ? "left" : "right";
     const previousFile = this.files[safeAlias];
-    const fileName = `duckdiff-${safeAlias}-${this.revision}.csv`;
+    const fileName = `duckdiff-${safeAlias}-${this.revision}.${format}`;
     this.revision += 1;
-    await database.registerFileText(fileName, csv);
+    if (format === "csv") {
+      if (typeof payload !== "string") {
+        throw new Error("CSV snapshots must be registered as text.");
+      }
+      await database.registerFileText(fileName, payload);
+    } else {
+      if (!(payload instanceof Uint8Array)) {
+        throw new Error("Parquet snapshots must be registered as binary buffers.");
+      }
+      await database.registerFileBuffer(fileName, payload);
+    }
     const connection = await database.connect();
     try {
+      const source =
+        format === "csv"
+          ? `read_csv_auto('${fileName}', header = true, sample_size = 20480)`
+          : `read_parquet('${fileName}')`;
       await connection.query(
-        `CREATE OR REPLACE VIEW ${quoteIdentifier(safeAlias)} AS ` +
-          `SELECT * FROM read_csv_auto('${fileName}', header = true, sample_size = 20480)`,
+        `CREATE OR REPLACE VIEW ${quoteIdentifier(safeAlias)} AS SELECT * FROM ${source}`,
       );
       this.files[safeAlias] = fileName;
       if (previousFile !== null) {
@@ -141,7 +184,7 @@ export class DuckDiffEngine {
         (await connection.query(`SELECT COUNT(*) AS n FROM ${quoteIdentifier(safeAlias)}`)) as ArrowTable,
       );
       const rowCount = Number(counted[0]?.n ?? 0);
-      return { columns, types, rowCount };
+      return { columns, types, rowCount, format };
     } finally {
       await connection.close();
     }
@@ -172,6 +215,75 @@ export class DuckDiffEngine {
       duplicates,
       nullKeys: Number(nullRows[0]?.null_keys ?? 0),
     };
+  }
+
+  private async nullStats(
+    alias: "left" | "right",
+    columns: readonly string[],
+  ): Promise<Record<string, unknown>> {
+    const rows = await this.query(buildNullStatsSql(alias, columns));
+    return rows[0] ?? {};
+  }
+
+  /**
+   * Distribution drift for the compared columns. Numeric columns get PSI and KS over
+   * reservoir samples (up to 20,000 non-null values per side); categorical columns get
+   * PSI over the top categories. Null rates are computed on the full table, not on the
+   * sample.
+   */
+  async drift(columns: readonly DriftColumn[], sampleSize = 20_000): Promise<DriftRow[]> {
+    if (columns.length === 0) return [];
+    const names = columns.map((entry) => entry.column);
+    const [leftStats, rightStats] = await Promise.all([
+      this.nullStats("left", names),
+      this.nullStats("right", names),
+    ]);
+    const leftRows = Number(leftStats.total ?? 0);
+    const rightRows = Number(rightStats.total ?? 0);
+    const rows: DriftRow[] = [];
+    for (const [index, entry] of columns.entries()) {
+      const numeric = isNumericType(entry.type);
+      const [leftSample, rightSample] = await Promise.all([
+        this.query(buildSampleSql("left", entry.column, sampleSize)),
+        this.query(buildSampleSql("right", entry.column, sampleSize)),
+      ]);
+      const toValue = (value: unknown): number | string =>
+        numeric ? Number(value) : formatCell(value);
+      const leftValues = leftSample
+        .map((row) => toValue(row.value))
+        .filter((value) => (typeof value === "number" ? Number.isFinite(value) : true));
+      const rightValues = rightSample
+        .map((row) => toValue(row.value))
+        .filter((value) => (typeof value === "number" ? Number.isFinite(value) : true));
+      let psiValue: number;
+      let ksValue: number | null;
+      if (numeric) {
+        const leftNumbers = leftValues as number[];
+        const rightNumbers = rightValues as number[];
+        psiValue = psi(leftNumbers, rightNumbers);
+        ksValue = ksStatistic(leftNumbers, rightNumbers);
+      } else {
+        psiValue = categoricalPsi(leftValues as string[], rightValues as string[]);
+        ksValue = null;
+      }
+      const rates = nullRates(
+        Number(leftStats[`null_${index}`] ?? 0),
+        leftRows,
+        Number(rightStats[`null_${index}`] ?? 0),
+        rightRows,
+      );
+      rows.push({
+        column: entry.column,
+        kind: numeric ? "numeric" : "categorical",
+        psi: psiValue,
+        ks: ksValue,
+        leftNullRate: rates.left,
+        rightNullRate: rates.right,
+        nullDeltaPoints: rates.deltaPoints,
+        verdict: driftVerdict(psiValue, ksValue, rates.deltaPoints),
+      });
+    }
+    return rows;
   }
 
   async runSql(sql: string): Promise<DiffRow[]> {

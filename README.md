@@ -184,6 +184,17 @@ The output is a static bundle. Serve `dist/` from any static host or CDN; adding
 Dockerfile would only wrap nginx without changing what runs. This repository ships the
 build, not a container that was never exercised.
 
+### Windows build without Node.js
+
+Each tag publishes `duckdiff-<version>-windows-x64.zip` under
+[Releases](https://github.com/ymorningstar/duckdiff/releases/latest). Unzip it and
+double-click `start.cmd`: a loopback-only static server starts on `127.0.0.1:4173` and your
+browser opens the app. The ZIP embeds a Node.js runtime so the target machine needs no
+Node install. It is a portable launcher, not an installer, and it is unsigned, so
+SmartScreen may warn on first run. The CI job starts the packaged launcher, fetches
+`index.html` and the 39 MB WASM module over loopback, and checks that `..%2F` traversal
+returns 403 before publishing. Verify the archive against `SHA256SUMS.txt` first.
+
 ### Scripts
 
 | Command | What it does |

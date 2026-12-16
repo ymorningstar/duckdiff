@@ -1,6 +1,6 @@
 {
   "name": "duckdiff",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Browser-side diff of two CSV or Parquet snapshots with DuckDB-WASM, drift metrics, and a repair script.",
   "author": "Youssif Abdelfattah <ymorningstar@users.noreply.github.com>",

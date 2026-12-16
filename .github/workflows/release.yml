@@ -1,0 +1,116 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Type-check
+        run: npm run typecheck
+
+      - name: Test
+        run: npm test
+
+      - name: Production build
+        run: npm run build
+
+      - name: Assemble portable Windows build
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json | ConvertFrom-Json).version
+          $stage = "duckdiff-$version-windows-x64"
+          New-Item -ItemType Directory $stage | Out-Null
+          Copy-Item dist "$stage\dist" -Recurse
+          Copy-Item packaging/windows/server.mjs "$stage\server.mjs"
+          Copy-Item packaging/windows/start.cmd "$stage\start.cmd"
+          Copy-Item (Get-Command node).Source "$stage\node.exe"
+          @"
+          duckdiff $version - portable Windows x64 build
+          ===============================================
+
+          Double-click start.cmd. A local server starts on http://127.0.0.1:4173/
+          and your default browser opens the app.
+
+          This is a portable ZIP with a small launcher and an embedded Node.js
+          runtime. It is not an installer, it does not write to Program Files,
+          and it makes no network calls. Everything runs in the browser tab with
+          DuckDB-WASM; the server only serves files to loopback.
+
+          To use a different port:  start.cmd --no-open   after setting PORT,
+          e.g.  set PORT=8080 && start.cmd
+          "@ | Out-File -Encoding utf8 "$stage\README.txt"
+          Compress-Archive -Path "$stage\*" -DestinationPath "$stage.zip"
+
+      - name: Smoke-test the packaged layout
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json | ConvertFrom-Json).version
+          $stage = "duckdiff-$version-windows-x64"
+          $env:PORT = "4180"
+          $proc = Start-Process -FilePath "$stage\node.exe" `
+            -ArgumentList "`"$PWD\$stage\server.mjs`" --no-open" -PassThru
+          $ok = $false
+          for ($i = 0; $i -lt 20; $i++) {
+            Start-Sleep -Milliseconds 500
+            try {
+              $response = Invoke-WebRequest "http://127.0.0.1:4180/" -UseBasicParsing
+              if ($response.StatusCode -eq 200) { $ok = $true; break }
+            } catch { }
+          }
+          if (-not $ok) { Stop-Process -Id $proc.Id -Force; throw "server did not answer" }
+          $wasm = (Get-ChildItem "$stage\dist\assets\*.wasm" | Select-Object -First 1).Name
+          Invoke-WebRequest "http://127.0.0.1:4180/assets/$wasm" -UseBasicParsing | Out-Null
+          $traversal = 0
+          try {
+            Invoke-WebRequest "http://127.0.0.1:4180/..%2F..%2Fpackage.json" -UseBasicParsing | Out-Null
+          } catch {
+            $traversal = [int]$_.Exception.Response.StatusCode
+          }
+          Stop-Process -Id $proc.Id -Force
+          if ($traversal -ne 403) { throw "path traversal returned $traversal, expected 403" }
+          Write-Host "smoke ok: index 200, wasm 200, traversal 403"
+
+      - name: Checksums
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json | ConvertFrom-Json).version
+          $asset = "duckdiff-$version-windows-x64.zip"
+          $hash = (Get-FileHash $asset -Algorithm SHA256).Hash.ToLower()
+          "$hash  $asset" | Out-File -Encoding ascii SHA256SUMS.txt
+          Get-Content SHA256SUMS.txt
+          Get-Item $asset | Select-Object Name, Length
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json | ConvertFrom-Json).version
+          $asset = "duckdiff-$version-windows-x64.zip"
+          $notes = @"
+          Portable Windows x64 build of duckdiff $version, built on windows-latest from the tagged commit.
+
+          This is a ZIP containing the production web build, a small loopback-only launcher, and a Node.js runtime, so it runs without installing anything. It is not an installer and it is not code-signed, so SmartScreen may warn on first extraction or run. Unzip, then double-click start.cmd.
+
+          All diff and drift work still happens inside the browser tab with DuckDB-WASM; the launcher only serves local files on 127.0.0.1. Verify the download against SHA256SUMS.txt.
+          "@
+          gh release create "${{ github.ref_name }}" `
+            --title "${{ github.ref_name }}" `
+            --notes $notes `
+            $asset SHA256SUMS.txt
